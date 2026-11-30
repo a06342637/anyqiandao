@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator, model
 from app.db import SCHEMA_VERSION
 from app.checkin_state import DailyCheckinState
 from app.schemas import NetworkRoute, ProxyInput
-from app.providers import Provider
+from app.providers import NEW_API_SESSION, Provider, uses_new_api
 
 Timestamp = Annotated[float, Field(ge=0, le=253402300799, allow_inf_nan=False, strict=True)]
 Balance = Annotated[float, Field(ge=-1e15, le=1e15, allow_inf_nan=False, strict=True)]
@@ -44,6 +44,13 @@ class BackupAccount(BaseModel):
     def provider_matches(self):
         if self.result and self.result.get('provider') not in (None, self.provider):
             raise ValueError('凭证平台与账号平台不一致')
+        if self.result and self.result.get('session_kind') not in (None, NEW_API_SESSION):
+            raise ValueError('未知的会话凭证格式')
+        if uses_new_api(self.result):
+            sid = self.result.get('session_id')
+            if (self.provider != 'anyrouter' or not isinstance(sid, str) or not 1 <= len(sid) <= 128
+                    or not sid.isascii() or not all(c.isalnum() or c in '_-' for c in sid)):
+                raise ValueError('AnyRouter 新版会话凭证不完整')
         return self
 
 

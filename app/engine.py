@@ -6,12 +6,12 @@ import time
 import httpx
 
 from app.config import TARGET_ORIGIN
-from app.providers import verified_reward
+from app.providers import uses_new_api, verified_reward
 from app.random_schedule import dispatch_window, plan_window
 from app.checkin_state import balance_credit, beijing_day, submitted_today, fixed_reward
 from app.errors import HostKeyRequired, TaskError
 from app.proxy import ProxyBridge, detect_protocol
-from app.router_service import RouterService, quota_of
+from app.router_service import RouterService, matches_reported_reward, quota_of
 from app.worker_lock import WorkerLock
 from app.network_routes import OPERATION_LABELS, route_for
 from app.resources import memory_status
@@ -176,6 +176,7 @@ class Engine:
             if not account:
                 self.finish(job, 'cancelled', '账号已删除')
                 return
+            self.prepare_credential_rotation(account)
             payload = self.store.vault.open(job['payload_enc'], f'job:{job["id"]}') if job['payload_enc'] else {}
             if job['kind'] == 'insights':
                 job['_insight_options'] = payload
@@ -453,6 +454,8 @@ class Engine:
             except TaskError as error:
                 if error.code != 'invalid' or refreshed:
                     raise
+                if uses_new_api(account['result']) and job.get('_checkin_submitted'):
+                    raise TaskError('uncertain', 'AnyRouter 提交后凭证校验未通过，不会在本轮重新登录或重复签到') from None
                 if job.get('_submission_at'):
                     self.store.clear_rejected_submission(account['id'], job['_submission_at'])
                 job['_checkin_started'] = False
@@ -463,7 +466,7 @@ class Engine:
             result, proxy_id = await self.retry_no_credit(job, account, result, proxy_id, settings,
                 lambda: self.routed(job, account, 'checkin', settings,
                     lambda active_route: self.checkin_or_observed(job, account, active_route, settings)))
-            if result['code'] in ('signed', 'no_credit') and job.get('_submission_at'):
+            if result['code'] in ('signed', 'already_signed', 'no_credit') and job.get('_submission_at'):
                 self.store.clear_rejected_submission(account['id'], job['_submission_at'])
             now = time.time()
             before, after = result.get('quota_before'), result.get('quota_after')
@@ -541,7 +544,7 @@ class Engine:
                 now = time.time()
                 quota, used = observed.get('quota'), quota_of(observed.get('profile') or {}, 'used_quota')
                 gain = balance_credit(state.model_dump(), {'quota': quota, 'used_quota': used})
-                if fixed_reward(gain):
+                if fixed_reward(gain) and not uses_new_api(account['result']):
                     job['_submission_at'] = state.submitted_at
                     return {'code': 'signed', 'receipt_code': 'accepted', 'message': '只读复核已确认上次请求延迟到账 $25；本次未重复提交',
                             'quota': quota, 'quota_before': state.quota, 'quota_after': quota,
@@ -591,18 +594,21 @@ class Engine:
             gain = balance_credit({'quota': result.get('quota_before'), 'used_quota': result.get('used_before')},
                                   {'quota': result.get('quota_after'), 'used_quota': result.get('used_after')})
             same_day = len({beijing_day(at) for at in (before_at, result.get('claimed_at', before_at), after_at, now)}) == 1
-            if result['code'] == 'signed' and (not verified_reward(account.get('provider', 'anyrouter'), gain) or not same_day):
+            modern = uses_new_api(account['result'])
+            valid_reward = (matches_reported_reward(gain, result.get('receipt_reward')) if modern
+                            else verified_reward(account.get('provider', 'anyrouter'), gain))
+            if result['code'] == 'signed' and (not valid_reward or not same_day):
                 result = {**result, 'code': 'uncertain', 'reward_amount': None,
                           'message': '未通过本轮签到前后余额核验，不能确认该平台奖励到账'}
             if result['code'] == 'already_signed':
                 result = {**result, 'code': 'no_credit' if gain == 0 else 'uncertain', 'reward_amount': None,
                           'message': '网站提示已领取，但本轮没有核实到账；未计为成功'}
             if result['code'] == 'signed':
-                result = {**result, 'reward_amount': 25.0 if account.get('provider', 'anyrouter') == 'anyrouter' else gain}
+                result = {**result, 'reward_amount': min(gain, result['receipt_reward']) if modern else 25.0 if account.get('provider', 'anyrouter') == 'anyrouter' else gain}
             self.store.observe_account(account['id'], identity, result.get('quota_before'), result.get('used_before'), at=before_at)
             self.store.observe_account(account['id'], identity, result.get('quota_after'), result.get('used_after'), at=after_at,
                                        confirm=result['code'] == 'signed' and same_day,
-                                       evidence='balance_credit' if account.get('provider') == 'agentrouter' else 'balance_25')
+                                       evidence='balance_credit' if modern or account.get('provider') == 'agentrouter' else 'balance_25')
         # Never turn this attempt's missing credit into success using an earlier reward.
         return result
 
@@ -683,6 +689,26 @@ class Engine:
         for line in result.get('logs', []):
             self.log_job(job, line, kind='script')
 
+    def prepare_credential_rotation(self, account):
+        credentials = account['result']
+        if not uses_new_api(credentials):
+            return
+
+        def persist(value):
+            purpose = f'result:{account["id"]}'
+            old = account['result_enc']
+            updated = {key: entry for key, entry in credentials.items() if key != '_persist_rotated_session'} | {'session': value}
+            sealed = self.store.vault.seal(updated, purpose)
+            with self.store.transaction() as connection:
+                changed = connection.execute('UPDATE accounts SET result_enc=?,updated=? WHERE id=? AND result_enc=?',
+                                             (sealed, time.time(), account['id'], old)).rowcount
+                if changed != 1:
+                    raise TaskError('cancelled', '会话续期期间账号凭证已改变，未覆盖新凭证，也未继续操作')
+            account['result_enc'] = sealed
+            credentials['session'] = value
+
+        credentials['_persist_rotated_session'] = persist
+
     async def refresh_for_checkin(self, job, account, password, route, settings, proxy_id):
         await self.refresh_credentials(job, account, password, route, settings, proxy_id)
 
@@ -712,10 +738,15 @@ class Engine:
             credentials, proxy_id = await self.routed(job, account, 'refresh', settings, lambda active_route: self.service.extract(account['login']['username'], password, active_route, settings))
         if not credentials.get('session') or not str(credentials.get('api_user', '')).isdigit():
             raise TaskError('missing_session', '自动重新提取未获得完整凭证，未提交签到')
+        if (uses_new_api(credentials) and account['result']
+                and str(credentials['api_user']) != str(account['result'].get('api_user'))):
+            raise TaskError('invalid', '重新登录得到的用户 ID 与原账号不同，未覆盖凭证，也未提交签到')
         now = time.time()
+        sealed = self.store.vault.seal(credentials, f'result:{account["id"]}')
         self.store.execute("UPDATE accounts SET result_enc=?,validity='valid',message='自动重新提取成功',last_extracted=?,last_validated=?,quota=?,proxy_id=?,updated=? WHERE id=?",
-                           (self.store.vault.seal(credentials, f'result:{account["id"]}'), now, now, credentials.get('quota'), proxy_id, now, account['id']))
-        account.update(result=credentials, validity='valid', last_extracted=now)
+                           (sealed, now, now, credentials.get('quota'), proxy_id, now, account['id']))
+        account.update(result=credentials, result_enc=sealed, validity='valid', last_extracted=now)
+        self.prepare_credential_rotation(account)
         if agent_result:
             result = self.resolve_checkin_receipt(account, agent_result, settings)
             self.store.record_checkin(account['id'], job['id'], result['code'], result.get('quota_before'), result.get('quota_after'),

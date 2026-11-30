@@ -94,7 +94,7 @@ def merge_daily_state(previous, incoming, api_user, now):
     return state
 
 
-def observe_balance(previous, api_user, quota, used_quota, now, *, confirm=False, evidence='receipt'):
+def observe_balance(previous, api_user, quota, used_quota, now, *, confirm=False, evidence='receipt', infer_fixed_reward=True):
     identity, day = str(api_user), beijing_day(now)
     if previous and previous.api_user != identity:
         previous = None
@@ -115,7 +115,7 @@ def observe_balance(previous, api_user, quota, used_quota, now, *, confirm=False
         state.evidence = evidence
     elif confirmed_today(previous, identity, now):
         state.confirmed_at, state.evidence = previous.confirmed_at, previous.evidence
-    elif confirm or fixed_reward(gain):
+    elif infer_fixed_reward and fixed_reward(gain):
         state.confirmed_at = now
         state.last_signed_at = now
         state.evidence = evidence if confirm else 'balance_25'

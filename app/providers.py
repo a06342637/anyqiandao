@@ -8,6 +8,13 @@ ORIGINS = {'anyrouter': 'https://anyrouter.top', 'agentrouter': 'https://agentro
 LABELS = {'anyrouter': 'AnyRouter', 'agentrouter': 'AgentRouter'}
 
 
+NEW_API_SESSION = 'new_api'
+
+
+def uses_new_api(credentials):
+    return bool(credentials and credentials.get('session_kind') == NEW_API_SESSION)
+
+
 def origin_for(provider):
     if provider not in ORIGINS:
         raise ValueError('不支持的账号平台')

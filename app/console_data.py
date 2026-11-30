@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from app.errors import TaskError
+from app.providers import uses_new_api
 from app.responses import parse_response, profile_result
 
 
@@ -116,7 +117,8 @@ async def read_console(session, credentials, settings, options):
     result.update(range=options['range'], since=since, until=until, timezone=settings.timezone, usage=None, usage_error='')
     try:
         query = urlencode({'start_timestamp': since, 'end_timestamp': until, 'default_time': bucket})
-        status, text = await session.api('/api/data/self/?' + query, headers=headers)
+        path = '/api/data/self' if uses_new_api(credentials) else '/api/data/self/'
+        status, text = await session.api(path + '?' + query, headers=headers)
         result['usage'] = usage_view(response_data(status, text), since, until, bucket, settings.timezone, credentials['api_user'])
     except TaskError as error:
         if error.code == 'invalid':

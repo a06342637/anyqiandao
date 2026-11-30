@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from app.config import VERSION
 from app.db import SCHEMA_VERSION
 from app.checkin_state import BEIJING, beijing_day
-from app.providers import Provider, account_fingerprint
+from app.providers import Provider, account_fingerprint, uses_new_api
 from app.schemas import AccountEdit, ActionInput, CheckinConfirmationInput, ImportInput, QueueSettings, Reorder, RuntimeSettings, Selection
 from app.statistics import checkin_statistics
 
@@ -242,6 +242,8 @@ def account_router(store, auth, engine):
             raise HTTPException(404, '该账号尚无可复制的凭证')
         if account['validity'] == 'invalid':
             raise HTTPException(409, '该凭证已确认失效，请重新提取')
+        if uses_new_api(account['result']):
+            raise HTTPException(409, 'AnyRouter 新版会话不支持旧版 Session 或 GitHub 配置导出')
         return {'session': account['result']['session'], 'api_user': str(account['result']['api_user'])}
 
     @router.get('/accounts/{account_id}/login')
@@ -290,7 +292,7 @@ def account_router(store, auth, engine):
         where, values = store.selection_where(payload, exportable=True)
         summary = store.one('SELECT COUNT(*) AS count,COALESCE(SUM(LENGTH(result_enc)+100),0) AS size FROM accounts WHERE ' + where, values)
         if not summary['count']:
-            raise HTTPException(400, '选择中没有可导出的成功结果；未提取和已失效的账号不会导出')
+            raise HTTPException(400, '选择中没有可导出的旧版凭证；AnyRouter 新版会话不支持旧版导出')
         if summary['size'] > 1048576:
             raise HTTPException(413, '选择集较大，请使用下载配置；不会截断复制内容')
         response = export_stream(payload)
@@ -301,7 +303,7 @@ def account_router(store, auth, engine):
     def export_link(payload: Selection, token=Depends(auth.require)):
         count = store.selection_count(payload, exportable=True)
         if not count:
-            raise HTTPException(400, '选择中没有可导出的成功结果')
+            raise HTTPException(400, '选择中没有可导出的旧版凭证')
         ticket = secrets.token_urlsafe(32)
         digest = hashlib.sha256(ticket.encode()).hexdigest()
         with store.transaction() as connection:

@@ -103,7 +103,7 @@ export default function AccountsPage({ timezone, onExtract, onLogs }: { timezone
     if (!await confirm({ title: `永久删除 ${count} 个账号？`, message: '账号、保存的密码和凭证都会被删除，签到计划中的对应账号一并移除。此操作无法撤销。', confirmLabel: '删除', danger: true })) return;
     void run(async () => { const result = await api<{ removed: number }>('/accounts/delete', 'POST', selection.payload); selection.clear(); toast(`已删除 ${result.removed} 个账号`, 'success'); });
   };
-  const canCopy = (account: Account) => !busy && account.has_result && account.validity !== 'invalid';
+  const canCopy = (account: Account) => !busy && account.has_result && account.has_legacy_credentials !== false && account.validity !== 'invalid';
   const startDrag = (id: string) => (event: PointerEvent<HTMLButtonElement>) => {
     if (!canSort || event.button !== 0 || pointer.current) return;
     event.preventDefault();

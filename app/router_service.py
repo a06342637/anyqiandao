@@ -21,8 +21,8 @@ from playwright.async_api import TimeoutError as BrowserTimeout
 from playwright.async_api import async_playwright
 
 from app.config import TARGET_ORIGIN
-from app.providers import origin_for, ORIGINS, verified_reward
-from app.checkin_state import balance_credit, beijing_day, fixed_reward
+from app.providers import NEW_API_SESSION, ORIGINS, origin_for, uses_new_api, verified_reward
+from app.checkin_state import balance_credit, beijing_day, finite_amount, fixed_reward
 from app.console_data import read_console
 from app.errors import TaskError
 from app.proxy import allowed_destination
@@ -32,13 +32,19 @@ from app.vendor import anyrouter_checkin
 anyrouter_checkin.print = lambda *args, **kwargs: None
 DEBUG = bool(__import__('os').environ.get('ANY_BROWSER_DEBUG'))
 CHECKIN_PATH = '/api/user/sign_in'
+NEW_CHECKIN_PATH = '/api/user/checkin'
+REFRESH_PATH = '/api/user/auth/refresh'
+REFRESH_COOKIE = 'new_api_refresh'
+REFRESH_COOKIE_PATH = '/api/user/auth'
+LOGIN_PATH = '/api/user/login'
+MAX_RESPONSE_BYTES = 1048576
 REQUEST_MARKER = 'x-any-assistant-checkin'
 
-FETCH = '''async ({path, method, headers, body, timeout}) => {
+FETCH = '''async ({path, method, headers, body, timeout, redirect}) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
-    const response = await fetch(path, {method, headers, body: body ?? undefined, credentials: 'include', cache: 'no-store', redirect: method === 'GET' ? 'follow' : 'manual', signal: controller.signal});
+    const response = await fetch(path, {mode: 'same-origin', method, headers, body: body ?? undefined, credentials: 'include', cache: 'no-store', redirect, signal: controller.signal});
     const text = await response.text();
     return {status: response.status, type: response.type, text: text.slice(0, 1048576)};
   } finally {
@@ -67,6 +73,47 @@ def checkin_gain(before, after):
                           {'quota': quota_of(after), 'used_quota': quota_of(after, 'used_quota')})
 
 
+def same_origin(url, origin):
+    try:
+        address = urlsplit(url)
+        return address.scheme == 'https' and address.netloc.lower() in (urlsplit(origin).netloc, urlsplit(origin).netloc + ':443')
+    except ValueError:
+        return False
+
+
+def auth_bundle(status, text, expected_id=None, expected_sid=None):
+    payload = parse_response(status, text)
+    data = payload.get('data')
+    if payload.get('success') is not True or not isinstance(data, dict):
+        raise TaskError('upstream_error', 'AnyRouter 未返回有效的新版登录会话')
+    if data.get('require_verification') or data.get('flow_token') or data.get('require_2fa') or data.get('requires_2fa'):
+        raise TaskError('needs_manual', 'AnyRouter 登录需要二次验证，已停止自动登录')
+    profile = profile_result(200, json.dumps({'success': True, 'data': data.get('user')}), expected_id)
+    access_token = data.get('access_token')
+    session = data.get('session')
+    sid = session.get('sid') if isinstance(session, dict) else None
+    if (not isinstance(access_token, str) or not access_token.isascii() or not access_token.isprintable()
+            or not 1 <= len(access_token) <= 16384 or any(c.isspace() for c in access_token)
+            or not isinstance(sid, str) or not sid.isascii() or not all(c.isalnum() or c in '_-' for c in sid)
+            or not 1 <= len(sid) <= 128):
+        raise TaskError('missing_session', 'AnyRouter 登录没有返回完整访问令牌或会话 ID')
+    if expected_sid is not None and sid != expected_sid:
+        raise TaskError('invalid', 'AnyRouter 返回的会话与保存的会话不符，未更新凭证')
+    return access_token, sid, str(profile['id'])
+
+
+def reported_reward(payload, day):
+    data = payload.get('data')
+    if not isinstance(data, dict) or data.get('checkin_date') != day:
+        return None
+    raw = data.get('quota_awarded')
+    return raw / 500000 if type(raw) is int and 0 < raw <= 2**53 else None
+
+
+def matches_reported_reward(gain, reward):
+    return finite_amount(gain) and finite_amount(reward) and reward > 0 and abs(gain - reward) < 0.000001
+
+
 def navigation_error(error):
     text = str(error)
     return any(marker in text for marker in ('Execution context was destroyed', 'Cannot find context', 'navigating', 'detached', 'Frame was detached'))
@@ -75,10 +122,10 @@ def navigation_error(error):
 def translate(error, stage=''):
     text = str(error)
     if DEBUG:
-        print(f'[browser error during {stage}] {text[:300]}', flush=True)
+        print(f'[browser error during {stage}: {type(error).__name__}]', flush=True)
     if 'Executable doesn' in text or 'playwright install' in text:
         return TaskError('browser_missing', '浏览器运行环境未安装，请运行 python -m playwright install chromium')
-    if any(marker in text for marker in ('net::ERR_', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'Failed to fetch', 'NetworkError')):
+    if any(marker in text for marker in ('net::ERR_', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'Failed to fetch', 'NetworkError', 'AbortError')):
         return TaskError('network_error', '浏览器网络连接中断，可更换代理', retry_proxy=True)
     return TaskError('login_error', '登录页面发生变化或浏览器操作失败，请检查网站')
 
@@ -95,6 +142,7 @@ class BrowserSession:
         self.page = None
         self.user_agent = ''
         self.request_marker = secrets.token_urlsafe(24)
+        self.access_token = None
 
     async def __aenter__(self):
         self.manager = async_playwright()
@@ -132,11 +180,16 @@ class BrowserSession:
         elif any(address.hostname == urlsplit(value).hostname or (address.hostname or '').endswith('.' + urlsplit(value).hostname)
                  for value in ORIGINS.values() if value != self.origin):
             await request_route.abort()
-        elif address.hostname == urlsplit(self.origin).hostname and (address.path == CHECKIN_PATH or self.provider == 'agentrouter' and address.path == '/api/user/self'):
+        elif address.hostname == urlsplit(self.origin).hostname and (
+            address.path == CHECKIN_PATH
+            or (self.provider == 'anyrouter' and (address.path == REFRESH_PATH
+                or address.path == NEW_CHECKIN_PATH and request.method != 'GET'))
+            or (self.provider == 'agentrouter' and address.path == '/api/user/self')
+        ):
             headers = dict(request.headers)
             marker = headers.pop(REQUEST_MARKER, None)
             expected = 'GET' if address.path == '/api/user/self' else 'POST'
-            if request.method != expected or marker != self.request_marker:
+            if not same_origin(request.url, self.origin) or request.method != expected or marker != self.request_marker:
                 await request_route.abort()
             else:
                 await request_route.continue_(headers=headers)
@@ -175,7 +228,7 @@ class BrowserSession:
 
     async def open(self, path, deadline):
         # Navigation covers the whole page load through the proxy, so it gets the remaining login budget rather than the connect timeout.
-        budget = max(5.0, min(deadline - time.monotonic(), self.settings.login_timeout))
+        budget = max(0.001, min(deadline - time.monotonic(), self.settings.login_timeout))
         try:
             await self.page.goto(self.origin + path, wait_until='domcontentloaded', timeout=budget * 1000)
         except BrowserTimeout:
@@ -206,7 +259,7 @@ class BrowserSession:
             raise
 
     async def challenge_visible(self):
-        for selector in ('iframe[src*="captcha"]', 'iframe[src*="challenges.cloudflare.com"]', '#nocaptcha', '.nc-container'):
+        for selector in ('[data-sitekey]', 'input[name="cf-turnstile-response"]', 'iframe[src*="captcha"]', 'iframe[src*="challenges.cloudflare.com"]', '#nocaptcha', '.nc-container'):
             locator = self.page.locator(selector)
             count = await self.quietly(locator.count) or 0
             for position in range(count):
@@ -232,39 +285,49 @@ class BrowserSession:
         return False
 
     async def api(self, path, *, method='GET', headers=None, body=None, timeout=30000, deadline=None):
-        page_address = urlsplit(getattr(self.page, 'url', self.origin))
-        if page_address.scheme != 'https' or page_address.hostname != urlsplit(self.origin).hostname or page_address.port not in (None, 443):
-            raise TaskError('invalid', '当前页面不属于该账号平台，已阻止发送凭证或请求')
+        if not path.startswith('/api/') or '\\' in path:
+            raise TaskError('upstream_error', '当前请求不是站点 API，已阻止发送凭证或请求')
         deadline = deadline or time.monotonic() + self.settings.login_timeout
         request_headers = dict(headers or {})
-        if path == CHECKIN_PATH and method == 'POST':
+        endpoint = urlsplit(path).path
+        if endpoint in (CHECKIN_PATH, NEW_CHECKIN_PATH, REFRESH_PATH) and method == 'POST':
             request_headers[REQUEST_MARKER] = self.request_marker
-        if self.provider == 'agentrouter' and path == '/api/user/self':
+        if self.provider == 'agentrouter' and endpoint == '/api/user/self':
             request_headers[REQUEST_MARKER] = self.request_marker
-        payload = {'path': path, 'method': method, 'headers': request_headers, 'body': body, 'timeout': timeout}
+        if self.access_token:
+            request_headers['Authorization'] = 'Bearer ' + self.access_token
+        redirect = 'follow' if method == 'GET' and not self.access_token else 'manual'
+        payload = {'path': path, 'method': method, 'headers': request_headers, 'body': body, 'redirect': redirect}
+        uncertain_message = ('AnyRouter 会话续期响应未确认，请重新提取凭证' if endpoint == REFRESH_PATH
+                             else '签到请求可能已发送，但响应未确认；不会立即重复提交')
         for attempt in range(4):
+            if not same_origin(getattr(self.page, 'url', self.origin), self.origin):
+                raise TaskError('upstream_error', '当前页面不属于该账号平台，已阻止发送凭证或请求')
+            payload['timeout'] = min(timeout, max(1, int((deadline - time.monotonic()) * 1000)))
             try:
                 result = await self.page.evaluate(FETCH, payload)
             except BrowserError as error:
                 if method != 'GET':
-                    raise TaskError('uncertain', '签到请求可能已发送，但响应未确认；不会立即重复提交') from None
+                    raise TaskError('upstream_error' if endpoint == REFRESH_PATH else 'uncertain', uncertain_message) from None
                 if navigation_error(error) and attempt < 3:
                     await self.settle(deadline)
                     continue
                 raise translate(error) from None
             if result.get('type') == 'opaqueredirect' or 300 <= result['status'] < 400:
-                raise TaskError('uncertain', '签到请求返回重定向，未确认领取；不会自动跟随或重复提交')
+                raise TaskError('upstream_error' if method == 'GET' or endpoint == REFRESH_PATH else 'uncertain',
+                                '网站请求返回重定向，未自动跟随或重复提交')
             if is_waf_challenge(result['text']):
                 if method != 'GET':
-                    raise TaskError('uncertain', '签到请求返回验证页面，结果未确认；不会自动重发或切换代理')
-                await self.page.reload(wait_until='domcontentloaded')
+                    raise TaskError('needs_manual' if endpoint == REFRESH_PATH else 'uncertain',
+                                    '网站请求返回验证页面，结果未确认；不会自动重发或切换代理')
+                await self.page.reload(wait_until='domcontentloaded', timeout=payload['timeout'])
                 await self.settle(deadline)
                 continue
             return result['status'], result['text']
         raise TaskError('upstream_error', '网站反复返回验证页面，本次未判定凭证失效；可更换代理', retry_proxy=True)
 
-    async def cookies(self):
-        cookie_list = await self.context.cookies([self.origin])
+    async def cookies(self, path=''):
+        cookie_list = await self.context.cookies([self.origin + path])
         return {cookie['name']: cookie['value'] for cookie in cookie_list if cookie.get('value')}
 
 
@@ -300,9 +363,14 @@ class RouterService:
         try:
             provider = credentials.get('provider', 'anyrouter')
             async with BrowserSession(route, settings, provider) as session:
+                deadline = time.monotonic() + settings.login_timeout
+                if provider == 'anyrouter' and uses_new_api(credentials):
+                    await session.open('/sign-in', deadline)
+                    await self.resume_anyrouter(session, credentials, deadline)
+                    yield session
+                    return
                 await session.context.add_cookies([{'name': 'session', 'value': credentials['session'], 'domain': urlsplit(session.origin).hostname,
                                                     'path': '/', 'secure': True, 'httpOnly': True, 'sameSite': 'Lax'}])
-                deadline = time.monotonic() + settings.login_timeout
                 await session.open('/login', deadline)
                 yield session
         except TaskError:
@@ -311,6 +379,25 @@ class RouterService:
             raise TaskError('network_error', '网站页面加载超时，可切换代理', retry_proxy=True) from None
         except BrowserError as error:
             raise translate(error, 'extract') from None
+
+    async def resume_anyrouter(self, session, credentials, deadline):
+        sid = credentials.get('session_id')
+        if not isinstance(sid, str) or not 1 <= len(sid) <= 128 or not sid.isascii() or not all(c.isalnum() or c in '_-' for c in sid):
+            raise TaskError('invalid', 'AnyRouter 会话 ID 缺失或无效，请重新提取')
+        await session.context.add_cookies([{'name': REFRESH_COOKIE, 'value': credentials['session'],
+                                            'domain': urlsplit(session.origin).hostname, 'path': REFRESH_COOKIE_PATH,
+                                            'secure': True, 'httpOnly': True, 'sameSite': 'Strict'}])
+        status, text = await session.api(REFRESH_PATH, method='POST', headers={'X-Auth-Session': sid}, deadline=deadline)
+        token, _, _ = auth_bundle(status, text, credentials['api_user'], sid)
+        cookies = await session.cookies(REFRESH_PATH)
+        refreshed = cookies.get(REFRESH_COOKIE)
+        if not refreshed or refreshed == credentials['session']:
+            raise TaskError('missing_session', 'AnyRouter 没有返回轮换后的刷新凭证，请重新提取')
+        if persist := credentials.get('_persist_rotated_session'):
+            persist(refreshed)
+        else:
+            credentials['session'] = refreshed
+        session.access_token = token
 
     async def validate(self, credentials, route, settings):
         async with self.signed_in(credentials, route, settings) as session:
@@ -399,6 +486,9 @@ class RouterService:
         if not 1 <= attempt_limit <= 3 or not 0 <= attempt_offset <= 2 or attempt_limit + attempt_offset > 3:
             raise ValueError('签到最多尝试三次')
         async with self.signed_in(credentials, route, settings) as session:
+            if uses_new_api(credentials):
+                return await self.checkin_new_api(credentials, session, before_submit, on_submit)
+
             async def read_profile():
                 status, text = await session.api('/api/user/self', headers=api_headers(credentials))
                 return profile_result(status, text, credentials['api_user'])
@@ -520,86 +610,151 @@ class RouterService:
                     'reward_amount': 25.0 if code == 'signed' else None,
                     'observed_before': observed_before, 'observed_after': observed_after, 'claimed_at': claimed_at}
 
+    async def checkin_new_api(self, credentials, session, before_submit, on_submit):
+        headers = api_headers(credentials)
+
+        async def read_profile():
+            status, text = await session.api('/api/user/self', headers=headers)
+            return profile_result(status, text, credentials['api_user'])
+
+        before = await read_profile()
+        observed_before = time.time()
+        before_quota, before_used = quota_of(before), quota_of(before, 'used_quota')
+        if before_quota is None or before_used is None:
+            raise TaskError('upstream_error', 'AnyRouter 签到前余额或消耗不完整，未提交签到')
+        if before_submit and (observed := before_submit(before, observed_before)):
+            return observed
+        if on_submit:
+            on_submit()
+        claimed_at = time.time()
+        status, text = await session.api(NEW_CHECKIN_PATH, method='POST', headers=headers)
+        try:
+            payload = parse_response(status, text)
+        except TaskError as error:
+            if error.code in ('invalid', 'needs_manual'):
+                raise
+            raise TaskError('uncertain', 'AnyRouter 签到已提交但回执未确认，不会自动重发') from None
+        if payload.get('success') is not True:
+            message = str(payload.get('message', '')) + ' ' + str(payload.get('message_key', ''))
+            if any(word in message.lower() for word in ('captcha', 'turnstile', '验证码', '人机验证', '验证失败')):
+                raise TaskError('needs_manual', 'AnyRouter 签到需要人工验证，未重发')
+        receipt_code, _ = checkin_result(status, text)
+        if receipt_code == 'already_signed':
+            return {'code': 'already_signed', 'message': 'AnyRouter 提示今天已签到，本轮未计新增',
+                    'quota': before_quota, 'quota_before': before_quota, 'quota_after': None,
+                    'used_before': before_used, 'used_after': None, 'logs': []}
+        day = beijing_day(claimed_at)
+        reward = reported_reward(payload, day)
+        gain, after, observed_after = None, {}, observed_before
+        for reading in range(3):
+            if reading:
+                await asyncio.sleep(1)
+            try:
+                after = await read_profile()
+            except TaskError:
+                continue
+            observed_after = time.time()
+            gain = checkin_gain(before, after) if quota_of(after, 'used_quota') is not None else None
+            if reward is None or matches_reported_reward(gain, reward):
+                break
+        same_day = all(beijing_day(at) == day for at in (observed_before, observed_after, time.time()))
+        signed = same_day and matches_reported_reward(gain, reward)
+        after_quota = quota_of(after)
+        return {'code': 'signed' if signed else 'uncertain',
+                'message': f'AnyRouter 已核实本轮新增 ${reward:.4f}' if signed else 'AnyRouter 已接收签到，但回执与余额未能核对到账；未重复提交',
+                'quota': after_quota if after_quota is not None else before_quota, 'quota_before': before_quota,
+                'quota_after': after_quota, 'used_before': before_used, 'used_after': quota_of(after, 'used_quota'),
+                'observed_before': observed_before, 'observed_after': observed_after, 'claimed_at': claimed_at,
+                'receipt_code': receipt_code, 'receipt_reward': reward, 'verified_gain': gain,
+                'reward_amount': reward if signed else None, 'logs': []}
+
     async def extract(self, username, password, route, settings):
         try:
             async with BrowserSession(route, settings) as session:
-                page = session.page
-                observed = {'login': None, 'profile': None, 'login_status': None}
-
-                async def capture(response):
-                    address = urlsplit(response.url)
-                    if address.hostname != urlsplit(TARGET_ORIGIN).hostname or address.path not in ('/api/user/login', '/api/user/self'):
-                        return
-                    try:
-                        body = await response.text()
-                        if len(body) > 1048576 or is_waf_challenge(body):
-                            return
-                        if address.path == '/api/user/login':
-                            observed['login_status'] = response.status
-                            observed['login'] = json.loads(body)
-                        elif response.status == 200:
-                            observed['profile'] = profile_result(response.status, body, None)
-                    except Exception:
-                        return
-                page.on('response', capture)
-                deadline = time.monotonic() + settings.login_timeout
+                deadline = time.monotonic() + max(1, settings.login_timeout - 5)
                 await session.open('/login', deadline)
-                username_box = page.get_by_placeholder('请输入您的用户名或邮箱地址', exact=True)
-                while True:
-                    if time.monotonic() > deadline:
-                        raise TaskError('login_error', '未找到登录表单，网站可能调整了页面或要求人工验证')
+                page = session.page
+                while time.monotonic() < deadline:
+                    if not same_origin(page.url, session.origin):
+                        raise TaskError('login_error', '登录页面离开 AnyRouter，未发送账号密码')
                     if await session.challenge_visible():
                         raise TaskError('needs_manual', '登录页面需要验证码或人工验证，已跳过')
                     if await session.dismiss_dialogs():
                         continue
-                    if await session.quietly(username_box.is_visible):
+                    modern = urlsplit(page.url).path.rstrip('/') == '/sign-in'
+                    if modern:
+                        user_box = page.locator('form input[name="username"]')
+                        password_box = page.locator('form input[name="password"][type="password"]')
+                        submit = page.locator('form button[type="submit"]')
+                    else:
+                        user_box = page.get_by_placeholder('请输入您的用户名或邮箱地址', exact=True)
+                        password_box = page.get_by_placeholder('请输入您的密码', exact=True)
+                        submit = page.get_by_role('button', name='继续', exact=True)
+                    if await session.quietly(user_box.is_visible) and await session.quietly(password_box.is_visible):
                         break
-                    email_option = page.get_by_role('button', name='mail 使用 邮箱或用户名 登录', exact=True)
-                    if not await session.quietly(email_option.count):
-                        email_option = page.get_by_text('使用 邮箱或用户名 登录', exact=True)
-                    if await session.quietly(email_option.count) and await session.quietly(email_option.first.is_visible):
-                        await email_option.first.click()
+                    if not modern:
+                        option = page.get_by_role('button', name='mail 使用 邮箱或用户名 登录', exact=True).first
+                        if not await session.quietly(option.is_visible):
+                            option = page.get_by_text('使用 邮箱或用户名 登录', exact=True).first
+                        if await session.quietly(option.is_visible):
+                            await option.click(timeout=self.login_step_timeout(deadline))
                     await asyncio.sleep(0.25)
-                await username_box.fill(username)
-                await page.get_by_placeholder('请输入您的密码', exact=True).fill(password)
-                submit = page.get_by_role('button', name='继续', exact=True)
+                else:
+                    raise TaskError('login_error', '未找到 AnyRouter 登录表单，网站可能调整了页面')
+                await user_box.fill(username, timeout=self.login_step_timeout(deadline))
+                await password_box.fill(password, timeout=self.login_step_timeout(deadline))
+                if not same_origin(page.url, session.origin):
+                    raise TaskError('login_error', '登录页面离开 AnyRouter，未提交账号密码')
+                def is_login_response(response):
+                    return (same_origin(response.url, session.origin) and urlsplit(response.url).path == LOGIN_PATH
+                            and response.request.method == 'POST')
                 try:
-                    await submit.click(timeout=5000)
+                    async with page.expect_response(is_login_response, timeout=self.login_step_timeout(deadline)) as response_wait:
+                        await submit.click(timeout=self.login_step_timeout(deadline))
+                    response = await response_wait.value
                 except BrowserTimeout:
-                    await session.dismiss_dialogs()
-                    await submit.click()
-                deadline = time.monotonic() + settings.login_timeout
-                while time.monotonic() < deadline:
                     if await session.challenge_visible():
-                        raise TaskError('needs_manual', '登录触发验证码或风控，已跳过')
-                    login = observed['login']
-                    if observed['login_status'] in (403, 429):
-                        raise TaskError('needs_manual', '网站拒绝登录或限制请求频率，需要人工处理')
-                    if isinstance(login, dict) and login.get('success') is False:
-                        message = str(login.get('message', login.get('msg', '')))
-                        if any(marker in message for marker in ('验证', '风控', '频繁', '次数')):
-                            raise TaskError('needs_manual', '网站要求验证或限制登录频率，已跳过')
+                        raise TaskError('needs_manual', '登录触发人工验证，已停止') from None
+                    raise
+                body = await response.text()
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise TaskError('upstream_error', 'AnyRouter 登录响应格式异常，未更新凭证')
+                if response.status in (403, 429) or is_waf_challenge(body):
+                    raise TaskError('needs_manual', '网站拒绝登录或需要人工验证，未更新凭证')
+                login = parse_response(response.status, body)
+                if login.get('success') is not True:
+                    message = (str(login.get('message', '')) + ' ' + str(login.get('message_key', ''))).lower()
+                    if any(word in message for word in ('验证', '风控', '频繁', '次数', 'captcha', 'turnstile', 'rate limit', 'too many')):
+                        raise TaskError('needs_manual', '网站要求验证或限制登录频率，已停止')
+                    if any(word in message for word in ('incorrect', 'banned', '不正确', '错误', '封禁')):
                         raise TaskError('invalid_credentials', '网站拒绝了登录，请核对账号密码或账号状态')
-                    user_id = None
-                    if observed['profile']:
-                        user_id = observed['profile']['id']
-                    elif isinstance(login, dict) and login.get('success') is True:
-                        candidate = login.get('data')
-                        if isinstance(candidate, dict) and str(candidate.get('id', '')).isdigit():
-                            user_id = candidate['id']
-                    if user_id is not None:
-                        status, text = await session.api('/api/user/self', headers={'New-Api-User': str(user_id), 'Accept': 'application/json'}, deadline=deadline)
-                        profile = profile_result(status, text, user_id)
-                        cookies = await session.cookies()
-                        if cookies.get('session'):
-                            return {'session': cookies['session'], 'api_user': str(profile['id']), 'cookies': cookies,
-                                    'quota': quota_of(profile), 'user_agent': session.user_agent}
+                    raise TaskError('login_error', 'AnyRouter 未接受登录，请检查网站的账密登录状态')
+                data = login.get('data')
+                if isinstance(data, dict) and (data.get('require_verification') or data.get('flow_token') or data.get('require_2fa') or data.get('requires_2fa')):
+                    raise TaskError('needs_manual', 'AnyRouter 登录需要二次验证，已停止自动登录')
+                if modern:
+                    token, sid, user_id = auth_bundle(response.status, body)
+                    refresh = (await session.cookies(REFRESH_PATH)).get(REFRESH_COOKIE)
+                    if not refresh:
+                        raise TaskError('missing_session', 'AnyRouter 登录成功但缺少刷新 Cookie，未更新凭证')
+                    session.access_token = token
+                    credentials = {'session_kind': NEW_API_SESSION, 'session': refresh, 'session_id': sid, 'api_user': user_id}
+                else:
+                    profile = profile_result(response.status, body, None)
+                    cookies = await session.cookies()
+                    if not cookies.get('session'):
                         raise TaskError('missing_session', '用户资料已返回，但缺少 session Cookie，不判定为提取成功')
-                    await asyncio.sleep(0.3)
-                raise TaskError('login_error', '登录未在规定时间内完成，请检查网站状态或是否启用了二次验证')
+                    credentials = {'session': cookies['session'], 'api_user': str(profile['id']), 'cookies': cookies}
+                status, text = await session.api('/api/user/self', headers=api_headers(credentials), deadline=deadline)
+                profile = profile_result(status, text, credentials['api_user'])
+                return credentials | {'quota': quota_of(profile), 'user_agent': session.user_agent}
         except TaskError:
             raise
         except BrowserTimeout:
-            raise TaskError('login_error', '登录表单或资料校验超时，未确认成功；不会因页面变化盲目切换代理') from None
+            raise TaskError('login_error', 'AnyRouter 登录表单或响应超时，请检查网站或人工验证要求') from None
         except BrowserError as error:
             raise translate(error, 'extract') from None
+
+    @staticmethod
+    def login_step_timeout(deadline):
+        return max(1, int((deadline - time.monotonic()) * 1000))

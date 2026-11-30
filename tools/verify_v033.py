@@ -370,7 +370,9 @@ class ReceiptTests(unittest.IsolatedAsyncioTestCase):
         session.settle = AsyncMock()
         self.assertEqual(await session.api('/api/user/self', method='GET'), (200, '{}'))
         self.assertEqual(session.page.evaluate.await_count, 2)
-        session.page.reload.assert_awaited_once_with(wait_until='domcontentloaded')
+        session.page.reload.assert_awaited_once()
+        self.assertEqual(session.page.reload.await_args.kwargs['wait_until'], 'domcontentloaded')
+        self.assertTrue(0 < session.page.reload.await_args.kwargs['timeout'] <= 30000)
         session.settle.assert_awaited_once()
 
     async def test_post_redirect_is_unconfirmed_without_retry(self):

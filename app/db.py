@@ -9,6 +9,7 @@ from decimal import Decimal
 from app.crypto import Vault
 from app.checkin_state import DailyCheckinState, observe_balance, confirmed_today, submitted_today, beijing_day, balance_credit, finite_amount
 from app.errors import TaskError
+from app.providers import uses_new_api
 from app.schemas import RuntimeSettings
 
 SCHEMA_VERSION = 14
@@ -241,6 +242,8 @@ class Store:
         connection.create_function('checkin_today_status', 5, lambda identifier, result, state, status, checked:
             self.daily_view({'id': identifier, 'result_enc': result, 'checkin_state_enc': state,
                              'checkin_status': status, 'last_checkin': checked}, at=query_time)['today_checkin'])
+        connection.create_function('legacy_exportable', 2, lambda identifier, result: bool(result and
+            not uses_new_api(self.vault.open(result, f'result:{identifier}'))))
         connection.execute('PRAGMA foreign_keys=ON')
         connection.execute('PRAGMA secure_delete=ON')
         try:
@@ -327,7 +330,7 @@ class Store:
             if str(credentials.get('api_user')) != str(api_user):
                 return None
             previous = self.daily_state(row)
-            state = observe_balance(previous, api_user, quota, used_quota, now, confirm=confirm, evidence=evidence)
+            state = observe_balance(previous, api_user, quota, used_quota, now, confirm=confirm, evidence=evidence, infer_fixed_reward=not uses_new_api(credentials))
             if previous and state.observed_at < previous.observed_at:
                 return previous
             current.execute('UPDATE accounts SET checkin_state_enc=? WHERE id=?',
@@ -383,10 +386,11 @@ class Store:
 
     def public_account(self, row):
         login = self.vault.open(row['login_enc'], f'login:{row["id"]}')
+        result = self.vault.open(row['result_enc'], f'result:{row["id"]}') if row['result_enc'] else None
         return {key: row[key] for key in ('id', 'validity', 'message', 'last_validated', 'last_extracted', 'last_checkin',
                                          'checkin_status', 'quota', 'created', 'updated', 'note', 'position')} | {
             'username': login['username'], 'has_password': bool(login.get('password')), 'has_result': bool(row['result_enc']),
-            'provider': row['provider'],
+            'provider': row['provider'], 'has_legacy_credentials': bool(result and not uses_new_api(result)),
             'credential_source': 'password' if login.get('password') else 'session' if row['result_enc'] else 'missing',
             'last_balance': self.checkin_balance(account_id=row['id']), 'checkin_route': json.loads(row['checkin_route']),
             **self.daily_view(row)}
@@ -413,7 +417,7 @@ class Store:
         if selection.only_extracted or exportable:
             clauses.append('result_enc IS NOT NULL')
         if exportable:
-            clauses.append("validity!='invalid'")
+            clauses.append("validity!='invalid' AND legacy_exportable(id,result_enc)")
         return ' AND '.join(clauses) or '1', values
 
     @staticmethod
