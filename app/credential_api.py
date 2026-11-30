@@ -45,7 +45,8 @@ def credential_router(store, auth):
                 identifier = uuid.uuid4().hex
                 now = time.time()
                 login = store.vault.seal({'username': username, 'password': None}, f'login:{identifier}')
-                result = store.vault.seal({'session': item.session, 'api_user': item.api_user}, f'result:{identifier}')
+                credentials = item.model_dump(include={'session', 'api_user', 'session_kind', 'session_id'}, exclude_none=True)
+                result = store.vault.seal(credentials, f'result:{identifier}')
                 connection.execute("INSERT INTO accounts(id,login_hash,login_enc,result_enc,validity,message,last_extracted,created,updated,note,position) VALUES (?,?,?,?,'unknown',?,?,?,?,?,(SELECT COALESCE(MAX(position),0)+1 FROM accounts))",
                                    (identifier, fingerprint, login, result, 'Session 手动导入；仅签到，失效后等待手动更新凭证', now, now, now, item.note.strip()))
                 known[item.api_user] = identifier
@@ -70,7 +71,7 @@ def credential_router(store, auth):
             old = store.vault.open(row['result_enc'], f'result:{account_id}') if row['result_enc'] else None
             if old and str(old.get('api_user')) != payload.api_user:
                 raise HTTPException(400, 'api_user 与当前账号不一致；不同账号请使用新导入，避免混用签到统计')
-            result = store.vault.seal(payload.model_dump(), f'result:{account_id}')
+            result = store.vault.seal(payload.model_dump(exclude_none=True), f'result:{account_id}')
             now = time.time()
             connection.execute("UPDATE accounts SET result_enc=?,validity='unknown',message='凭证已手动更新，等待验证；未执行自动登录',last_extracted=?,last_validated=NULL,quota=NULL,updated=? WHERE id=?",
                                (result, now, now, account_id))

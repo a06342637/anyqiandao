@@ -83,6 +83,14 @@
 .credential-notice { align-items: flex-start; line-height: 1.7; }
 .credential-notice > svg { flex-shrink: 0; margin-top: 3px; }
 .credential-import .form-hint { margin: 14px 0; line-height: 1.7; }
+.credential-helper { margin-bottom: 22px; padding: 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft, var(--bg)); font-size: 12px; line-height: 1.8; }
+.credential-helper-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.credential-helper-heading strong { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; }
+.credential-helper ol { padding-left: 20px; margin: 14px 0; }
+.credential-helper li + li { margin-top: 7px; }
+.credential-helper code { overflow-wrap: anywhere; }
+.credential-helper summary { cursor: pointer; color: var(--muted); }
+.credential-helper pre { max-height: 280px; overflow: auto; padding: 12px; border-radius: 8px; background: var(--surface); font-size: 11px; white-space: pre-wrap; word-break: break-word; }
 .insights-modal.modal { width: 1040px; max-width: calc(100vw - 48px); }
 .insight-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
 .insight-controls .segmented { margin: 0; }

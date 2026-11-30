@@ -43,6 +43,23 @@ class ImportInput(StrictModel):
 class CredentialPair(StrictModel):
     session: str = Field(min_length=1, max_length=65536)
     api_user: str = Field(min_length=1, max_length=20)
+    session_kind: Literal['new_api'] | None = None
+    session_id: str | None = Field(default=None, min_length=1, max_length=128, pattern=r'^[A-Za-z0-9_-]+$')
+
+    @model_validator(mode='before')
+    @classmethod
+    def clean_refresh_cookie(cls, value):
+        if isinstance(value, dict) and isinstance(value.get('session'), str) and value['session'].strip().startswith('new_api_refresh='):
+            if value.get('session_kind') != 'new_api':
+                raise ValueError('new_api_refresh 请使用新版会话，并提供 session_id')
+            value = {**value, 'session': value['session'].strip()[16:].split(';', 1)[0].strip()}
+        return value
+
+    @model_validator(mode='after')
+    def complete_session(self):
+        if (self.session_kind == 'new_api') != (self.session_id is not None):
+            raise ValueError('新版会话必须同时提供 session_kind=new_api 和 session_id；旧版请留空')
+        return self
 
     @field_validator('session')
     @classmethod

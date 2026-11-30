@@ -207,7 +207,7 @@ export default function AccountsPage({ timezone, onExtract, onLogs }: { timezone
     {data && <Pagination page={page} total={total} limit={limit} onChange={setPage} onLimitChange={setLimit} />}<div className="panel-footnote"><ShieldCheck size={14} />账密账号可自动修复失效凭证；Session 导入账号只签到，失效后等待手动更新。看板与令牌按需加载；AgentRouter 查询用户信息可能触发网站自动发放额度。</div>
     {extracting && <Reextract account={extracting} onClose={() => setExtracting(null)} />}
     {editing && <EditAccount account={editing} onClose={() => setEditing(null)} />}
-    {credentialAccount && <Modal title="更新 Session 凭证" subtitle="仅更新当前账号的 session 与 api_user，不需要登录密码。" onClose={() => setCredentialAccount(null)}><CredentialImport account={credentialAccount} onDone={() => setCredentialAccount(null)} /></Modal>}
+    {credentialAccount && <Modal title="更新 Session 凭证" subtitle="支持旧版 Session 和新版刷新会话；可粘贴 F12 JSON 自动填入，不需要登录密码。" onClose={() => setCredentialAccount(null)}><CredentialImport account={credentialAccount} onDone={() => setCredentialAccount(null)} /></Modal>}
     {insights && <AccountInsights account={insights.account} initialView={insights.view} timezone={timezone} onClose={() => setInsights(null)} />}
   </section>;
 }
