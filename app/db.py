@@ -9,7 +9,7 @@ from decimal import Decimal
 from app.crypto import Vault
 from app.checkin_state import DailyCheckinState, observe_balance, confirmed_today, submitted_today, beijing_day, balance_credit, finite_amount
 from app.errors import TaskError
-from app.providers import uses_new_api
+from app.providers import uses_access_token, uses_new_checkin
 from app.schemas import RuntimeSettings
 
 SCHEMA_VERSION = 14
@@ -243,7 +243,7 @@ class Store:
             self.daily_view({'id': identifier, 'result_enc': result, 'checkin_state_enc': state,
                              'checkin_status': status, 'last_checkin': checked}, at=query_time)['today_checkin'])
         connection.create_function('legacy_exportable', 2, lambda identifier, result: bool(result and
-            not uses_new_api(self.vault.open(result, f'result:{identifier}'))))
+            not uses_new_checkin(self.vault.open(result, f'result:{identifier}'))))
         connection.execute('PRAGMA foreign_keys=ON')
         connection.execute('PRAGMA secure_delete=ON')
         try:
@@ -330,7 +330,7 @@ class Store:
             if str(credentials.get('api_user')) != str(api_user):
                 return None
             previous = self.daily_state(row)
-            state = observe_balance(previous, api_user, quota, used_quota, now, confirm=confirm, evidence=evidence, infer_fixed_reward=not uses_new_api(credentials))
+            state = observe_balance(previous, api_user, quota, used_quota, now, confirm=confirm, evidence=evidence, infer_fixed_reward=not uses_new_checkin(credentials))
             if previous and state.observed_at < previous.observed_at:
                 return previous
             current.execute('UPDATE accounts SET checkin_state_enc=? WHERE id=?',
@@ -390,8 +390,8 @@ class Store:
         return {key: row[key] for key in ('id', 'validity', 'message', 'last_validated', 'last_extracted', 'last_checkin',
                                          'checkin_status', 'quota', 'created', 'updated', 'note', 'position')} | {
             'username': login['username'], 'has_password': bool(login.get('password')), 'has_result': bool(row['result_enc']),
-            'provider': row['provider'], 'has_legacy_credentials': bool(result and not uses_new_api(result)),
-            'credential_source': 'password' if login.get('password') else 'session' if row['result_enc'] else 'missing',
+            'provider': row['provider'], 'has_legacy_credentials': bool(result and not uses_new_checkin(result)),
+            'credential_source': 'access_token' if uses_access_token(result) else 'password' if login.get('password') else 'session' if result else 'missing',
             'last_balance': self.checkin_balance(account_id=row['id']), 'checkin_route': json.loads(row['checkin_route']),
             **self.daily_view(row)}
 
@@ -447,10 +447,11 @@ class Store:
                 existing = current.execute('SELECT id FROM jobs WHERE dedupe_key=?', (dedupe_key,)).fetchone()
                 if existing:
                     return existing['id'], False
-            existing = current.execute("SELECT id FROM jobs WHERE kind=? AND account_id IS ? AND proxy_id IS ? AND status IN ('pending','running')",
-                                       (kind, account_id, proxy_id)).fetchone()
-            if existing:
-                return existing['id'], False
+            if kind != 'token_import':
+                existing = current.execute("SELECT id FROM jobs WHERE kind=? AND account_id IS ? AND proxy_id IS ? AND status IN ('pending','running')",
+                                           (kind, account_id, proxy_id)).fetchone()
+                if existing:
+                    return existing['id'], False
             job_id = uuid.uuid4().hex
             encoded = self.vault.seal(payload, f'job:{job_id}') if payload else None
             current.execute('INSERT INTO jobs(id,account_id,proxy_id,kind,source,payload_enc,dedupe_key,created,not_after) VALUES (?,?,?,?,?,?,?,?,?)',

@@ -2,11 +2,12 @@ import asyncio
 import hashlib
 import sqlite3
 import time
+import uuid
 
 import httpx
 
 from app.config import TARGET_ORIGIN
-from app.providers import uses_new_api, verified_reward
+from app.providers import account_fingerprint, uses_access_token, uses_new_api, uses_new_checkin, verified_reward
 from app.random_schedule import dispatch_window, plan_window
 from app.checkin_state import balance_credit, beijing_day, submitted_today, fixed_reward
 from app.errors import HostKeyRequired, TaskError
@@ -171,6 +172,9 @@ class Engine:
         try:
             if job['kind'] == 'proxy_test':
                 await self.test_proxy(job)
+                return
+            if job['kind'] == 'token_import':
+                await self.import_access_token(job)
                 return
             account = self.store.account(job['account_id'])
             if not account:
@@ -384,6 +388,64 @@ class Engine:
             self.mark_proxy_failure(proxy, '代理不可用、认证失败或连接超时')
             self.finish(job, 'proxy_error', '代理不可用、认证失败或连接超时')
 
+    async def import_access_token(self, job):
+        payload = self.store.vault.open(job['payload_enc'], f'job:{job["id"]}')
+        token = payload['access_token']
+        target = payload.get('account_id')
+        account = self.store.account(target) if target else {}
+        if target and (not account or account['provider'] != 'anyrouter' or not uses_access_token(account['result'])):
+            raise TaskError('invalid', '找不到可更新的 AnyRouter 令牌账号')
+        settings = self.store.settings()
+        profile, _ = await self.routed(job, account, 'validate', settings,
+            lambda route: self.service.identify_access_token(token, route, settings))
+        api_user = str(profile['id'])
+        name = profile.get('username')
+        username = (name.strip()[:512] if isinstance(name, str) else '') or f'AnyRouter {api_user}'
+        fingerprint = account_fingerprint(self.store.vault, username)
+        credential = {'access_token': token, 'api_user': api_user}
+        now = time.time()
+        with self.store.transaction() as connection:
+            current = None
+            if target:
+                current = connection.execute('SELECT * FROM accounts WHERE id=?', (target,)).fetchone()
+                if not current or current['result_enc'] != account['result_enc']:
+                    raise TaskError('invalid', '账号凭证已变化，请刷新账号列表后重试')
+                if str(account['result']['api_user']) != api_user:
+                    raise TaskError('invalid', '访问令牌属于其他 AnyRouter 账号，未更新')
+            else:
+                for row in connection.execute("SELECT * FROM accounts WHERE provider='anyrouter' AND result_enc IS NOT NULL"):
+                    existing = self.store.vault.open(row['result_enc'], f'result:{row["id"]}')
+                    if str(existing.get('api_user')) == api_user:
+                        raise TaskError('conflict', '该 AnyRouter 账号已添加；令牌账号可在账号列表更新令牌')
+            if current:
+                identifier = current['id']
+                sealed = self.store.vault.seal(credential, f'result:{identifier}')
+                connection.execute("UPDATE accounts SET result_enc=?,validity='valid',message='访问令牌已验证并保存',last_extracted=?,last_validated=?,quota=?,updated=? WHERE id=?",
+                                   (sealed, now, now, quota_of(profile), now, identifier))
+                connection.execute('DELETE FROM console_results WHERE account_id=?', (identifier,))
+            else:
+                if connection.execute('SELECT 1 FROM accounts WHERE login_hash=?', (fingerprint,)).fetchone():
+                    raise TaskError('conflict', '账号名称已存在，但无法核对用户 ID；请先验证现有账号或修改它的显示名称')
+                identifier = uuid.uuid4().hex
+                login = self.store.vault.seal({'username': username, 'password': None}, f'login:{identifier}')
+                sealed = self.store.vault.seal(credential, f'result:{identifier}')
+                connection.execute("""INSERT INTO accounts(id,login_hash,login_enc,result_enc,validity,message,last_extracted,last_validated,quota,created,updated,position)
+                    VALUES (?,?,?,?,'valid','访问令牌已验证并保存',?,?,?,?,?,(SELECT COALESCE(MAX(position),0)+1 FROM accounts))""",
+                    (identifier, fingerprint, login, sealed, now, now, quota_of(profile), now, now))
+            message = '访问令牌已更新'
+            if not target:
+                if settings.auto_checkin:
+                    schedule_id = self.store.auto_schedule(connection, settings.auto_checkin_interval_minutes)
+                    connection.execute('INSERT OR IGNORE INTO schedule_accounts VALUES (?,?)', (schedule_id, identifier))
+                    schedule = connection.execute('SELECT * FROM schedules WHERE id=?', (schedule_id,)).fetchone()
+                    if schedule['mode'] == 'random_window':
+                        plan_window(connection, schedule, now)
+                self.store.enqueue('checkin', identifier, source='import:access_token', connection=connection)
+                message = '访问令牌已保存，签到已加入队列'
+            connection.execute("UPDATE jobs SET account_id=?,status='success',message=?,payload_enc=NULL,finished=? WHERE id=?",
+                               (identifier, message, now, job['id']))
+        self.log_job(job | {'account_id': identifier}, message, kind='system')
+
     async def perform(self, job, account, password, route, settings, proxy_id):
         if account.get('provider') == 'agentrouter' and job['kind'] in ('extract', 'checkin'):
             await self.perform_agentrouter(job, account, password, settings)
@@ -452,9 +514,13 @@ class Engine:
             try:
                 result, proxy_id = await self.routed(job, account, 'checkin', settings, lambda active_route: self.checkin_or_observed(job, account, active_route, settings))
             except TaskError as error:
+                if uses_access_token(account['result']) and error.code in ('invalid', 'permission_denied'):
+                    if job.get('_submission_at'):
+                        self.store.clear_rejected_submission(account['id'], job['_submission_at'])
+                    raise
                 if error.code != 'invalid' or refreshed:
                     raise
-                if uses_new_api(account['result']) and job.get('_checkin_submitted'):
+                if uses_new_checkin(account['result']) and job.get('_checkin_submitted'):
                     raise TaskError('uncertain', 'AnyRouter 提交后凭证校验未通过，不会在本轮重新登录或重复签到') from None
                 if job.get('_submission_at'):
                     self.store.clear_rejected_submission(account['id'], job['_submission_at'])
@@ -544,7 +610,7 @@ class Engine:
                 now = time.time()
                 quota, used = observed.get('quota'), quota_of(observed.get('profile') or {}, 'used_quota')
                 gain = balance_credit(state.model_dump(), {'quota': quota, 'used_quota': used})
-                if fixed_reward(gain) and not uses_new_api(account['result']):
+                if fixed_reward(gain) and not uses_new_checkin(account['result']):
                     job['_submission_at'] = state.submitted_at
                     return {'code': 'signed', 'receipt_code': 'accepted', 'message': '只读复核已确认上次请求延迟到账 $25；本次未重复提交',
                             'quota': quota, 'quota_before': state.quota, 'quota_after': quota,
@@ -594,7 +660,7 @@ class Engine:
             gain = balance_credit({'quota': result.get('quota_before'), 'used_quota': result.get('used_before')},
                                   {'quota': result.get('quota_after'), 'used_quota': result.get('used_after')})
             same_day = len({beijing_day(at) for at in (before_at, result.get('claimed_at', before_at), after_at, now)}) == 1
-            modern = uses_new_api(account['result'])
+            modern = uses_new_checkin(account['result'])
             valid_reward = (matches_reported_reward(gain, result.get('receipt_reward')) if modern
                             else verified_reward(account.get('provider', 'anyrouter'), gain))
             if result['code'] == 'signed' and (not valid_reward or not same_day):
@@ -713,6 +779,8 @@ class Engine:
         await self.refresh_credentials(job, account, password, route, settings, proxy_id)
 
     async def refresh_credentials(self, job, account, password, route, settings, proxy_id):
+        if uses_access_token(account['result']):
+            raise TaskError('invalid', 'AnyRouter 访问令牌已失效，请在账号列表更新令牌')
         checking_in = job['kind'] == 'checkin'
         operation = '签到' if checking_in else '检测'
         enabled = settings.auto_reextract if checking_in else job.get('_repair_invalid', settings.auto_reextract)

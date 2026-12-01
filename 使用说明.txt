@@ -1,4 +1,4 @@
-any签到助手 v0.7.9 使用说明
+any签到助手 v0.8.0 使用说明
 
 添加账号：点击 AnyRouter / AgentRouter 按钮切换平台，当前平台高亮。单个、批量和 CSV 导入归入所选平台；AgentRouter 使用账密导入。
 

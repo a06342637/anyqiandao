@@ -132,7 +132,7 @@ def backup_router(store, auth):
                 login = {'username': username}
                 if item.get('password'):
                     login['password'] = str(item['password'])
-                result = item.get('result') if isinstance(item.get('result'), dict) and item['result'].get('session') else None
+                result = item.get('result')
                 incoming_state = DailyCheckinState.model_validate(item['daily_checkin']) if item.get('daily_checkin') else None
                 if not result or not valid_observation(incoming_state, result.get('api_user'), now):
                     incoming_state = None

@@ -15,6 +15,14 @@ def uses_new_api(credentials):
     return bool(credentials and credentials.get('session_kind') == NEW_API_SESSION)
 
 
+def uses_access_token(credentials):
+    return bool(credentials and credentials.get('access_token'))
+
+
+def uses_new_checkin(credentials):
+    return uses_new_api(credentials) or uses_access_token(credentials)
+
+
 def origin_for(provider):
     if provider not in ORIGINS:
         raise ValueError('不支持的账号平台')

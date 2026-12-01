@@ -179,7 +179,7 @@
 .input-panel { --entry-gutter: 24px; }
 .account-entry-content { padding-inline: var(--entry-gutter); min-width: 0; }
 .input-panel .account-entry-content form { padding: 0; }
-.account-entry-content > .segmented { margin: 0 0 22px; }
+.account-entry-content > .segmented { margin: 0 0 22px; flex-wrap: wrap; row-gap: 0; }
 .account-entry-content > .notice { margin: 14px 0 0; }
 .account-entry-content .provider-choice { margin-bottom: 22px; }
 .provider-choice .account-filter-button { min-height: 38px; padding: 7px 16px; font-size: 13px; }

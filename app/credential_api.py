@@ -3,7 +3,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from app.schemas import CredentialImport, CredentialPair
+from app.schemas import AccessTokenInput, CredentialImport, CredentialPair
 from app.random_schedule import plan_window
 
 
@@ -57,6 +57,13 @@ def credential_router(store, auth):
                     jobs.append(job_id)
         store.log('system', f'手动导入 {added} 个 Session 账号，跳过 {skipped} 个重复账号；不保存或猜测密码，不执行自动登录')
         return {'added': added, 'skipped': skipped, 'account_ids': identifiers, 'job_ids': jobs, 'queued': len(jobs)}
+
+    @router.post('/accounts/access-token')
+    def import_access_token(payload: AccessTokenInput):
+        if not store.enough_space():
+            raise HTTPException(507, '数据盘可用空间不足 64MB，未提交访问令牌')
+        job_id, _ = store.enqueue('token_import', source='import:access_token', payload=payload.model_dump(exclude_none=True))
+        return {'job_id': job_id}
 
     @router.put('/accounts/{account_id}/credentials')
     def update_credentials(account_id: str, payload: CredentialPair):

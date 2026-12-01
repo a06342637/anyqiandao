@@ -4,8 +4,8 @@ from pydantic import BaseModel, Field, StringConstraints, field_validator, model
 
 from app.db import SCHEMA_VERSION
 from app.checkin_state import DailyCheckinState
-from app.schemas import NetworkRoute, ProxyInput
-from app.providers import NEW_API_SESSION, Provider, uses_new_api
+from app.schemas import AccessTokenInput, CredentialPair, NetworkRoute, ProxyInput
+from app.providers import NEW_API_SESSION, Provider, uses_access_token, uses_new_api
 
 Timestamp = Annotated[float, Field(ge=0, le=253402300799, allow_inf_nan=False, strict=True)]
 Balance = Annotated[float, Field(ge=-1e15, le=1e15, allow_inf_nan=False, strict=True)]
@@ -36,6 +36,10 @@ class BackupAccount(BaseModel):
     @classmethod
     def valid_credentials(cls, value):
         if value is not None:
+            if uses_access_token(value):
+                AccessTokenInput(access_token=value['access_token'])
+                CredentialPair.clean_api_user(value.get('api_user'))
+                return value
             if not isinstance(value.get('session'), str) or not 1 <= len(value['session']) <= 65536 or not str(value.get('api_user', '')).isdigit():
                 raise ValueError('备份凭证不完整')
         return value
@@ -46,6 +50,8 @@ class BackupAccount(BaseModel):
             raise ValueError('凭证平台与账号平台不一致')
         if self.result and self.result.get('session_kind') not in (None, NEW_API_SESSION):
             raise ValueError('未知的会话凭证格式')
+        if uses_access_token(self.result) and (self.provider != 'anyrouter' or any(key in self.result for key in ('session', 'session_kind', 'session_id'))):
+            raise ValueError('AnyRouter 访问令牌凭证格式有误')
         if uses_new_api(self.result):
             sid = self.result.get('session_id')
             if (self.provider != 'anyrouter' or not isinstance(sid, str) or not 1 <= len(sid) <= 128

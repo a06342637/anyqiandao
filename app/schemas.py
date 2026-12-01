@@ -91,6 +91,16 @@ class CredentialImport(StrictModel):
     accounts: list[CredentialInput] = Field(min_length=1, max_length=100)
 
 
+class AccessTokenInput(StrictModel):
+    access_token: str = Field(min_length=5, max_length=256, pattern=r'^nap_[A-Za-z0-9_-]+$')
+    account_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
+
+    @field_validator('access_token', mode='before')
+    @classmethod
+    def clean_access_token(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
 class InsightInput(StrictModel):
     view: Literal['dashboard', 'tokens']
     range: Literal['day', 'week', 'month'] = 'day'

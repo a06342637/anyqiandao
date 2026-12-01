@@ -3,6 +3,7 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from app.providers import uses_access_token
 from app.schemas import InsightInput
 
 
@@ -17,6 +18,8 @@ def console_router(store, auth):
             account = connection.execute('SELECT result_enc,validity,login_enc FROM accounts WHERE id=?', (account_id,)).fetchone()
             if not account:
                 raise HTTPException(404, '账号不存在')
+            if account['result_enc'] and uses_access_token(store.vault.open(account['result_enc'], f'result:{account_id}')):
+                raise HTTPException(409, '令牌签到账号仅支持签到和检测余额')
             if not account['result_enc'] or account['validity'] == 'invalid':
                 login = store.vault.open(account['login_enc'], f'login:{account_id}')
                 raise HTTPException(409, '凭证缺失或已失效，请先' + ('重新提取凭证' if login.get('password') else '手动更新 session 与 api_user'))

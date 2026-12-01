@@ -51,9 +51,9 @@ const labels: Record<string, string> = {
   network_error: '网络异常', proxy_error: '代理异常', login_error: '登录未完成', invalid_credentials: '账密有误', password_required: '需输入密码',
   script_error: '脚本异常', checkin_failed: '签到失败', uncertain: '结果待确认', upstream_error: '网站异常', error: '执行异常',
   healthy: '连通', unavailable: '不可用', needs_trust: '待确认指纹', host_key_required: '待确认指纹', browser_missing: '缺少浏览器',
-  missing_session: '凭证不完整',
+  missing_session: '凭证不完整', permission_denied: '权限不足', conflict: '账号冲突',
 };
-export const kindLabel = (kind: string) => ({ extract: '提取凭证', validate: '有效性检测', balance: '检测余额', checkin: '签到', insights: '账号数据查询', proxy_test: '代理测试', script: '签到脚本', backup: '备份', system: '系统' }[kind] || kind);
+export const kindLabel = (kind: string) => ({ extract: '提取凭证', token_import: '验证访问令牌', validate: '有效性检测', balance: '检测余额', checkin: '签到', insights: '账号数据查询', proxy_test: '代理测试', script: '签到脚本', backup: '备份', system: '系统' }[kind] || kind);
 export function Badge({ status, label }: { status: string; label?: string }) {
   const tone = ['valid', 'success', 'signed', 'manual_confirmed', 'healthy'].includes(status) ? 'green' : ['invalid', 'invalid_credentials', 'error', 'unavailable', 'script_error', 'checkin_failed'].includes(status) ? 'red' : ['running'].includes(status) ? 'blue' : ['no_credit', 'already_signed', 'blocked', 'needs_manual', 'needs_trust', 'uncertain', 'network_error', 'proxy_error', 'host_key_required'].includes(status) ? 'amber' : 'gray';
   return <span className={`badge ${tone}`}><span className="badge-dot" />{label || labels[status] || status}</span>;

@@ -12,7 +12,7 @@ export interface Account extends DailyCheckin {
   provider: Provider;
   checkin_route: NetworkRoute;
   id: string; username: string; validity: string; message: string; has_password: boolean; has_result: boolean; has_legacy_credentials?: boolean;
-  credential_source: 'password' | 'session' | 'missing';
+  credential_source: 'password' | 'session' | 'access_token' | 'missing';
   last_validated: number | null; last_extracted: number | null; last_checkin: number | null;
   checkin_status: string | null; quota: number | null; created: number; updated: number; note: string; position: number; last_balance: CheckinBalance | null;
 }

@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from app.config import VERSION
 from app.db import SCHEMA_VERSION
 from app.checkin_state import BEIJING, beijing_day
-from app.providers import Provider, account_fingerprint, uses_new_api
+from app.providers import Provider, account_fingerprint, uses_access_token, uses_new_api
 from app.schemas import AccountEdit, ActionInput, CheckinConfirmationInput, ImportInput, QueueSettings, Reorder, RuntimeSettings, Selection
 from app.statistics import checkin_statistics
 
@@ -242,6 +242,8 @@ def account_router(store, auth, engine):
             raise HTTPException(404, '该账号尚无可复制的凭证')
         if account['validity'] == 'invalid':
             raise HTTPException(409, '该凭证已确认失效，请重新提取')
+        if uses_access_token(account['result']):
+            raise HTTPException(409, '访问令牌仅用于助手签到，无法导出为旧版配置')
         if uses_new_api(account['result']):
             raise HTTPException(409, 'AnyRouter 新版会话不支持旧版 Session 或 GitHub 配置导出')
         return {'session': account['result']['session'], 'api_user': str(account['result']['api_user'])}

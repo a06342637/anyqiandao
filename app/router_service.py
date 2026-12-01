@@ -21,7 +21,7 @@ from playwright.async_api import TimeoutError as BrowserTimeout
 from playwright.async_api import async_playwright
 
 from app.config import TARGET_ORIGIN
-from app.providers import NEW_API_SESSION, ORIGINS, origin_for, uses_new_api, verified_reward
+from app.providers import NEW_API_SESSION, ORIGINS, origin_for, uses_access_token, uses_new_api, uses_new_checkin, verified_reward
 from app.checkin_state import balance_credit, beijing_day, finite_amount, fixed_reward
 from app.console_data import read_console
 from app.errors import TaskError
@@ -65,7 +65,23 @@ def quota_of(profile, field='quota'):
 
 
 def api_headers(credentials):
-    return {'New-Api-User': str(credentials['api_user']), 'Accept': 'application/json', 'Cache-Control': 'no-store'}
+    headers = {'Accept': 'application/json', 'Cache-Control': 'no-store'}
+    if 'api_user' in credentials:
+        headers['New-Api-User'] = str(credentials['api_user'])
+    return headers
+
+
+def check_access_token_response(status, text, permission):
+    if status == 401:
+        raise TaskError('invalid', 'AnyRouter 访问令牌无效、已过期或已撤销，请在账号列表更新令牌')
+    if status != 403:
+        return
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return
+    if isinstance(payload, dict) and payload.get('code') == 'ACCESS_TOKEN_SCOPE_DENIED':
+        raise TaskError('permission_denied', f'AnyRouter 访问令牌缺少「{permission}」权限，请在 AnyRouter 中勾选后重试')
 
 
 def checkin_gain(before, after):
@@ -358,12 +374,20 @@ class PageClient:
 class RouterService:
     @asynccontextmanager
     async def signed_in(self, credentials, route, settings):
-        if not credentials or not credentials.get('session') or not str(credentials.get('api_user', '')).isdigit():
+        token_auth = uses_access_token(credentials)
+        if not token_auth and (not credentials or not credentials.get('session') or not str(credentials.get('api_user', '')).isdigit()):
             raise TaskError('invalid', '尚未获取凭证，请先提取')
         try:
             provider = credentials.get('provider', 'anyrouter')
+            if token_auth and provider != 'anyrouter':
+                raise TaskError('invalid', '访问令牌仅适用于 AnyRouter')
             async with BrowserSession(route, settings, provider) as session:
                 deadline = time.monotonic() + settings.login_timeout
+                if token_auth:
+                    await session.open('/sign-in', deadline)
+                    session.access_token = credentials['access_token']
+                    yield session
+                    return
                 if provider == 'anyrouter' and uses_new_api(credentials):
                     await session.open('/sign-in', deadline)
                     await self.resume_anyrouter(session, credentials, deadline)
@@ -401,9 +425,31 @@ class RouterService:
 
     async def validate(self, credentials, route, settings):
         async with self.signed_in(credentials, route, settings) as session:
-            status, text = await session.api('/api/user/self', headers=api_headers(credentials))
-            profile = profile_result(status, text, credentials['api_user'])
+            profile = await self.read_profile(session, credentials)
             return {'profile': profile, 'quota': quota_of(profile)}
+
+    async def read_profile(self, session, credentials):
+        status, text = await session.api('/api/user/self', headers=api_headers(credentials))
+        if uses_access_token(credentials):
+            check_access_token_response(status, text, '个人资料 → 查看')
+        return profile_result(status, text, credentials.get('api_user'))
+
+    async def token_checkin_status(self, session, credentials):
+        status, text = await session.api(NEW_CHECKIN_PATH, headers=api_headers(credentials))
+        check_access_token_response(status, text, '钱包 → 查看')
+        payload = parse_response(status, text)
+        data = payload.get('data')
+        stats = data.get('stats') if isinstance(data, dict) else None
+        if payload.get('success') is not True or not isinstance(stats, dict) or type(stats.get('checked_in_today')) is not bool:
+            raise TaskError('upstream_error', 'AnyRouter 未返回有效的签到状态，请检查网站签到功能后重试')
+        return stats['checked_in_today']
+
+    async def identify_access_token(self, token, route, settings):
+        credentials = {'access_token': token}
+        async with self.signed_in(credentials, route, settings) as session:
+            profile = await self.read_profile(session, credentials)
+            await self.token_checkin_status(session, credentials | {'api_user': str(profile['id'])})
+            return profile
 
     async def insights(self, credentials, route, settings, options):
         async with self.signed_in(credentials, route, settings) as session:
@@ -486,7 +532,7 @@ class RouterService:
         if not 1 <= attempt_limit <= 3 or not 0 <= attempt_offset <= 2 or attempt_limit + attempt_offset > 3:
             raise ValueError('签到最多尝试三次')
         async with self.signed_in(credentials, route, settings) as session:
-            if uses_new_api(credentials):
+            if uses_new_checkin(credentials):
                 return await self.checkin_new_api(credentials, session, before_submit, on_submit)
 
             async def read_profile():
@@ -611,23 +657,23 @@ class RouterService:
                     'observed_before': observed_before, 'observed_after': observed_after, 'claimed_at': claimed_at}
 
     async def checkin_new_api(self, credentials, session, before_submit, on_submit):
-        headers = api_headers(credentials)
-
-        async def read_profile():
-            status, text = await session.api('/api/user/self', headers=headers)
-            return profile_result(status, text, credentials['api_user'])
-
-        before = await read_profile()
+        token_auth = uses_access_token(credentials)
+        before = await self.read_profile(session, credentials)
         observed_before = time.time()
         before_quota, before_used = quota_of(before), quota_of(before, 'used_quota')
         if before_quota is None or before_used is None:
             raise TaskError('upstream_error', 'AnyRouter 签到前余额或消耗不完整，未提交签到')
         if before_submit and (observed := before_submit(before, observed_before)):
             return observed
+        if token_auth and await self.token_checkin_status(session, credentials):
+            return {'code': 'already_signed', 'message': 'AnyRouter 显示今天已签到，本轮未计新增',
+                    'quota': before_quota, 'quota_before': before_quota, 'used_before': before_used, 'logs': []}
         if on_submit:
             on_submit()
         claimed_at = time.time()
-        status, text = await session.api(NEW_CHECKIN_PATH, method='POST', headers=headers)
+        status, text = await session.api(NEW_CHECKIN_PATH, method='POST', headers=api_headers(credentials))
+        if token_auth:
+            check_access_token_response(status, text, '钱包 → 编辑')
         try:
             payload = parse_response(status, text)
         except TaskError as error:
@@ -650,7 +696,7 @@ class RouterService:
             if reading:
                 await asyncio.sleep(1)
             try:
-                after = await read_profile()
+                after = await self.read_profile(session, credentials)
             except TaskError:
                 continue
             observed_after = time.time()

@@ -3,6 +3,7 @@ import { ArrowDownToLine, BarChart3, CheckCheck, Coins, Copy, FileText, Filter, 
 import { api, copyText, downloadBlob, fetchApi, formatTime, refreshData, useResource } from './api';
 import { Badge, Button, EmptyState, ErrorNotice, LoadingState, Modal, Pagination, RefreshButton, useConfirm, usePageClamp, usePageSize, useToast, useTrack } from './ui';
 import CredentialImport from './CredentialImport';
+import AccessTokenImport from './AccessTokenImport';
 import DailyCheckinBadge from './DailyCheckinBadge';
 import AccountInsights, { type InsightView } from './AccountInsights';
 import { useSelection } from './selection';
@@ -179,9 +180,13 @@ export default function AccountsPage({ timezone, onExtract, onLogs }: { timezone
     <ErrorNotice message={error} retry={reload} />
     {!data ? !error && <LoadingState label="正在读取账号列表" /> : !items.length ? <EmptyState title={provider || validity || onlyExtracted || needsConfirmation ? '没有符合条件的账号' : '还没有账号'} description="可用账密自动提取，也可直接导入 Session 凭证后签到。" action={!provider && !validity && !onlyExtracted && !needsConfirmation && <Button variant="primary" onClick={onExtract}><Plus size={16} />添加账号</Button>} /> : <div className="table-container account-layout-container"><table className="account-table account-layout" ref={table} onPointerMove={moveDrag} onPointerUp={dropDrag} onPointerCancel={() => finishDrag()} onLostPointerCapture={() => { if (pointer.current) finishDrag(); }}>
       <thead><tr><th className="check-cell serial-cell"><span>序号</span><input type="checkbox" aria-label="选择本页账号" checked={checkedPage} onChange={event => items.forEach(account => selection.toggle(account.id, event.target.checked))} /></th><th>账号</th><th>凭证与时间</th><th>余额</th><th>账号操作</th></tr></thead>
-      <tbody>{items.map((account, index) => <tr key={account.id} data-account-id={account.id} className={`${selection.selected(account.id) ? 'selected-row' : ''} ${dragging === account.id ? 'dragging' : ''}`}>
+      <tbody>{items.map((account, index) => {
+        const tokenAccount = account.credential_source === 'access_token';
+        const canReextract = !tokenAccount && (account.has_password || account.provider === 'agentrouter' || !account.has_result);
+        const credentialAction = tokenAccount ? '更新令牌' : canReextract ? '重新提取' : '更新凭证';
+        return <tr key={account.id} data-account-id={account.id} className={`${selection.selected(account.id) ? 'selected-row' : ''} ${dragging === account.id ? 'dragging' : ''}`}>
         <td className="check-cell serial-cell"><span className="account-number" aria-label={`序号 ${(page - 1) * limit + index + 1}`}>{(page - 1) * limit + index + 1}</span><div className="row-selection-controls"><input type="checkbox" aria-label={`选择 ${account.username}`} checked={selection.selected(account.id)} onChange={event => selection.toggle(account.id, event.target.checked)} /><button type="button" className="drag-handle" aria-label={`排序 ${account.username}`} title="拖动排序，也可聚焦后按 Alt + ↑ / ↓；Esc 取消" disabled={!canSort} onPointerDown={startDrag(account.id)} onKeyDown={keyboardSort(account.id)}><GripVertical size={16} /></button></div></td>
-        <td className="account-identity"><strong>{account.username}</strong><div className="account-labels"><span className={`credential-source platform ${account.provider === 'agentrouter' ? 'agentrouter' : 'anyrouter'}`}>{account.provider === 'agentrouter' ? 'AgentRouter' : 'AnyRouter'}</span><span className={`credential-source ${account.has_password ? 'automatic' : 'manual'}`}>{account.has_password ? '账密账号 · 自动续签' : account.has_result ? 'Session 导入 · 仅签到' : '待补充凭证'}</span></div>{account.note && <span className="account-note" title={account.note}>{account.note}</span>}
+        <td className="account-identity"><strong>{account.username}</strong><div className="account-labels"><span className={`credential-source platform ${account.provider === 'agentrouter' ? 'agentrouter' : 'anyrouter'}`}>{account.provider === 'agentrouter' ? 'AgentRouter' : 'AnyRouter'}</span><span className={`credential-source ${account.has_password && !tokenAccount ? 'automatic' : 'manual'}`}>{tokenAccount ? '令牌签到' : account.has_password ? '账密账号 · 自动续签' : account.has_result ? 'Session 导入 · 仅签到' : '待补充凭证'}</span></div>{account.note && <span className="account-note" title={account.note}>{account.note}</span>}
           <details className="account-copy-menu"><summary><Copy size={13} />复制账号与凭证</summary><div className="account-copy-tools">
             <div className="account-copy-group" aria-label={`${account.username} 的登录信息`}><span>账密</span><button className="mini-copy" disabled={busy} onClick={() => copyLogin(account, 'username')} title="复制账号">账号</button><button className="mini-copy" disabled={busy || !account.has_password} onClick={() => copyLogin(account, 'password')} title="复制密码">密码</button><button className="mini-copy" disabled={busy || !account.has_password} onClick={() => copyLogin(account, 'both')} title="复制为 账号----密码">账号----密码</button></div>
             <div className="account-copy-group" aria-label={`${account.username} 的 Cookie 凭证`}><span>凭证</span><button className="mini-copy" disabled={!canCopy(account)} onClick={() => copyAccount(account, 'session')} title="复制 session Cookie">session</button><button className="mini-copy" disabled={!canCopy(account)} onClick={() => copyAccount(account, 'api_user')} title="复制 api_user">api_user</button><button className="mini-copy" disabled={!canCopy(account)} onClick={() => copyAccount(account, 'config')} title="复制 GitHub 签到配置（单行 JSON 数组）">GitHub 配置</button></div>
@@ -196,18 +201,21 @@ export default function AccountsPage({ timezone, onExtract, onLogs }: { timezone
         <td className="account-operations-cell"><div className="account-action-grid">
           <Button aria-label={`检测 ${account.username}`} disabled={busy || (!account.has_result && !(repairInvalid && account.has_password))} onClick={() => void action('validate', account)}><ShieldCheck size={13} />检测</Button>
           <Button aria-label={`签到 ${account.username}`} disabled={busy || (!account.has_result && !account.has_password)} onClick={() => void action('checkin', account)}><Play size={13} />签到</Button>
-          <Button aria-label={`${account.has_password || account.provider === 'agentrouter' || !account.has_result ? '重新提取' : '更新凭证'} ${account.username}`} disabled={busy} onClick={() => account.has_password || account.provider === 'agentrouter' || !account.has_result ? setExtracting(account) : setCredentialAccount(account)}><RefreshCw size={13} />{account.has_password || account.provider === 'agentrouter' || !account.has_result ? '重新提取' : '更新凭证'}</Button>
+          <Button aria-label={`${credentialAction} ${account.username}`} disabled={busy} onClick={() => canReextract ? setExtracting(account) : setCredentialAccount(account)}><RefreshCw size={13} />{credentialAction}</Button>
           <Button aria-label={`编辑 ${account.username}`} disabled={busy} onClick={() => setEditing(account)}><Pencil size={13} />编辑</Button>
-          <Button aria-label={`数据看板 ${account.username}`} disabled={busy || !account.has_result} onClick={() => setInsights({ account, view: 'dashboard' })}><BarChart3 size={13} />数据看板</Button>
-          <Button aria-label={`API 令牌 ${account.username}`} disabled={busy || !account.has_result} onClick={() => setInsights({ account, view: 'tokens' })}><KeyRound size={13} />API 令牌</Button>
+          <Button aria-label={`数据看板 ${account.username}`} disabled={busy || !account.has_result || tokenAccount} onClick={() => setInsights({ account, view: 'dashboard' })}><BarChart3 size={13} />数据看板</Button>
+          <Button aria-label={`API 令牌 ${account.username}`} disabled={busy || !account.has_result || tokenAccount} onClick={() => setInsights({ account, view: 'tokens' })}><KeyRound size={13} />API 令牌</Button>
           <button className="text-button account-log-action" onClick={() => onLogs(account.id)} aria-label={`查看 ${account.username} 的日志`}><FileText size={13} />明细日志</button>
         </div></td>
-      </tr>)}</tbody>
+      </tr>;
+      })}</tbody>
     </table></div>}
     {data && <Pagination page={page} total={total} limit={limit} onChange={setPage} onLimitChange={setLimit} />}<div className="panel-footnote"><ShieldCheck size={14} />账密账号可自动修复失效凭证；Session 导入账号只签到，失效后等待手动更新。看板与令牌按需加载；AgentRouter 查询用户信息可能触发网站自动发放额度。</div>
     {extracting && <Reextract account={extracting} onClose={() => setExtracting(null)} />}
     {editing && <EditAccount account={editing} onClose={() => setEditing(null)} />}
-    {credentialAccount && <Modal title="更新 Session 凭证" subtitle="支持旧版 Session 和新版刷新会话；可粘贴 F12 JSON 自动填入，不需要登录密码。" onClose={() => setCredentialAccount(null)}><CredentialImport account={credentialAccount} onDone={() => setCredentialAccount(null)} /></Modal>}
+    {credentialAccount && (credentialAccount.credential_source === 'access_token'
+      ? <Modal title="更新访问令牌" onClose={() => setCredentialAccount(null)}><AccessTokenImport accountId={credentialAccount.id} onDone={() => setCredentialAccount(null)} /></Modal>
+      : <Modal title="更新 Session 凭证" subtitle="支持旧版 Session 和新版刷新会话；可粘贴 F12 JSON 自动填入，不需要登录密码。" onClose={() => setCredentialAccount(null)}><CredentialImport account={credentialAccount} onDone={() => setCredentialAccount(null)} /></Modal>)}
     {insights && <AccountInsights account={insights.account} initialView={insights.view} timezone={timezone} onClose={() => setInsights(null)} />}
   </section>;
 }
